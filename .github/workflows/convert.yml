@@ -41,10 +41,10 @@ jobs:
           MAX=200
           N="${{ inputs.count }}"
           if [ -z "$N" ]; then
-            N=$(grep -cve '^[[:space:]]*$' pending.txt)
+            N=$(grep -cve '^[[:space:]]*$' pending.txt || echo 0)
           fi
           [ "$N" -gt "$MAX" ] && N=$MAX
-          TOTAL=$(grep -cve '^[[:space:]]*$' pending.txt)
+          TOTAL=$(grep -cve '^[[:space:]]*$' pending.txt || echo 0)
           if [ "$N" -gt "$TOTAL" ]; then N=$TOTAL; fi
           if [ "$N" -le 0 ]; then
             echo "codes=[]" >> "$GITHUB_OUTPUT"
