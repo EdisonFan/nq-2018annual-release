@@ -1,0 +1,6 @@
+work/
+parts/
+out/
+__pycache__/
+*.pyc
+batch_codes.json

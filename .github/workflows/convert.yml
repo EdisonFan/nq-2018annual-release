@@ -1,0 +1,167 @@
+name: 2018年报结构化转换 (PDF+MD -> Release)
+
+# 设计原则: 干净、单一职责、稳定
+#   - 一个仓库只做一件事: 下载PDF -> GNN转MD -> 清洗 -> 打包PDF/MD -> 发GitHub Release
+#   - 产物(zip)全部进 Release, 不进 git 历史 (仓库保持干净, 体积不膨胀)
+#   - Actions 不碰网盘 (并发上传限流不稳定); 网盘补传由沙箱侧低并发从 Release 拉取完成
+#   - 只 commit pending.txt 推进队列 -> push 事件触发下一轮, 形成自持链路
+#   - 单轮 matrix 上限 200 (GitHub 单 run 的 job 上限 256)
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: '本次处理数量 (从 pending.txt 头部取, 上限200)'
+        required: true
+        default: '200'
+  push:
+    branches: [main]
+    paths:
+      - 'pending.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nq-2018annual-release
+  cancel-in-progress: false
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      codes: ${{ steps.pick.outputs.codes }}
+      n: ${{ steps.pick.outputs.n }}
+      has_work: ${{ steps.pick.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pick
+        name: 生成待处理code列表
+        run: |
+          MAX=200
+          N="${{ inputs.count }}"
+          if [ -z "$N" ]; then
+            N=$(grep -cve '^[[:space:]]*$' pending.txt)
+          fi
+          [ "$N" -gt "$MAX" ] && N=$MAX
+          TOTAL=$(grep -cve '^[[:space:]]*$' pending.txt)
+          if [ "$N" -gt "$TOTAL" ]; then N=$TOTAL; fi
+          if [ "$N" -le 0 ]; then
+            echo "codes=[]" >> "$GITHUB_OUTPUT"
+            echo "n=0" >> "$GITHUB_OUTPUT"
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo "队列已空, 本轮无需转换"
+            exit 0
+          fi
+          JSON=$(head -n "$N" pending.txt | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
+          echo "codes=$JSON" >> "$GITHUB_OUTPUT"
+          echo "n=$N" >> "$GITHUB_OUTPUT"
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+          echo "本批待处理 ($N / 队列 $TOTAL): $JSON"
+
+  convert:
+    needs: pick
+    if: needs.pick.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        code: ${{ fromJSON(needs.pick.outputs.codes) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+      - name: 安装依赖
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: 预检网络 (官网)
+        continue-on-error: true
+        run: python3 precheck.py
+      - name: 下载+转换+清洗
+        run: python3 convert_one.py "${{ matrix.code }}" --workdir work
+      - name: 归档本job产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.code }}
+          path: |
+            work/*.md
+            work/*.pdf
+            work/result_*.json
+          retention-days: 30
+          if-no-files-found: ignore
+        if: always()
+
+  collect:
+    needs: [pick, convert]
+    if: always() && needs.pick.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: part-*
+
+      - name: 合并打包
+        run: python3 pack_release.py parts out "r${{ github.run_number }}"
+
+      - name: 汇总结果
+        run: python3 summarize.py "out/manifest_r${{ github.run_number }}.jsonl"
+
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+        run: |
+          set -e
+          TAG="r${{ github.run_number }}"
+          gh release create "$TAG" \
+            "out/pdf_${TAG}.zip" \
+            "out/md_${TAG}.zip" \
+            "out/manifest_${TAG}.jsonl" \
+            --title "2018年报 run ${TAG}" \
+            --notes "PDF+MD 结构化转换产物。manifest 含本批每条 code 的状态。" \
+            --repo "${{ github.repository }}"
+          echo "已发布 Release $TAG"
+
+      - name: 推进待处理队列
+        run: |
+          echo '${{ needs.pick.outputs.codes }}' > batch_codes.json
+          python3 advance_queue.py "${{ needs.pick.outputs.n }}" \
+            "out/manifest_r${{ github.run_number }}.jsonl" batch_codes.json
+
+      - name: 提交队列推进 (触发下一轮)
+        env:
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --unset-all http.https://github.com/.extraheader || true
+          if [ -n "$PUSH_TOKEN" ]; then
+            git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${{ github.repository }}.git"
+          fi
+          git add pending.txt
+          if git diff --cached --quiet; then
+            echo "队列无变化, 跳过提交"
+          else
+            git commit -m "chore: 推进队列 (run ${{ github.run_number }})"
+            for i in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                echo "队列已推送, 将触发下一轮"; break
+              fi
+              echo "push 失败, rebase 后重试 $i"
+              git pull --rebase origin main || true
+              sleep 5
+            done
+          fi
